@@ -151,7 +151,7 @@ jobs:
 
                   // Record every plate / button / lever the player places.
                   UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
-                      if (!enabled || !world.isClient) return ActionResult.PASS;
+                      if (!enabled || !world.isClient()) return ActionResult.PASS;
                       ItemStack stack = player.getStackInHand(hand);
                       if (stack.getItem() instanceof BlockItem bi && isTarget(bi.getBlock())) {
                           BlockPos pos = new ItemPlacementContext(player, hand, stack, hit).getBlockPos();
