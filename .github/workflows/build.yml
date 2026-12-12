@@ -1,0 +1,277 @@
+name: Build FPS Booster
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.2.1
+      - name: Write project files
+        run: |
+          mkdir -p $(dirname settings.gradle)
+          cat > settings.gradle <<'FPSEOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          FPSEOF
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'FPSEOF'
+          org.gradle.jvmargs=-Xmx2G
+          minecraft_version=1.21.11
+          yarn_mappings=1.21.11+build.4
+          loader_version=0.19.3
+          fabric_version=0.141.1+1.21.11
+          mod_version=1.0.0
+          FPSEOF
+          mkdir -p $(dirname build.gradle)
+          cat > build.gradle <<'FPSEOF'
+          plugins {
+              id 'fabric-loom' version '1.14-SNAPSHOT'
+          }
+          version = project.mod_version
+          group = 'com.fpsbooster'
+          base { archivesName = 'fps-booster' }
+          repositories {}
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") { expand "version": project.version }
+          }
+          tasks.withType(JavaCompile).configureEach { it.options.release = 21 }
+          java {
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+              withSourcesJar()
+          }
+          FPSEOF
+          mkdir -p $(dirname src/main/resources/fabric.mod.json)
+          cat > src/main/resources/fabric.mod.json <<'FPSEOF'
+          {
+            "schemaVersion": 1,
+            "id": "fpsbooster",
+            "version": "${version}",
+            "name": "FPS Booster",
+            "description": "Automatically places cobwebs on top of pressure plates, levers and buttons you place. Toggle with G (rebindable in Controls).",
+            "authors": ["You"],
+            "license": "MIT",
+            "icon": "assets/fpsbooster/icon.png",
+            "environment": "client",
+            "entrypoints": { "client": ["com.fpsbooster.FpsBoosterClient"] },
+            "depends": {
+              "fabricloader": ">=0.19.3",
+              "minecraft": "~1.21.11",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          FPSEOF
+          mkdir -p $(dirname src/main/resources/assets/fpsbooster/lang/en_us.json)
+          cat > src/main/resources/assets/fpsbooster/lang/en_us.json <<'FPSEOF'
+          {
+            "key.fpsbooster.toggle": "Toggle Auto Web",
+            "key.category.fpsbooster.main": "FPS Booster"
+          }
+          FPSEOF
+          mkdir -p $(dirname src/main/java/com/fpsbooster/FpsBoosterClient.java)
+          cat > src/main/java/com/fpsbooster/FpsBoosterClient.java <<'FPSEOF'
+          package com.fpsbooster;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+          import net.minecraft.block.Block;
+          import net.minecraft.block.BlockState;
+          import net.minecraft.block.Blocks;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.item.BlockItem;
+          import net.minecraft.item.ItemPlacementContext;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
+          import net.minecraft.network.packet.c2s.play.UpdateSelectedSlotC2SPacket;
+          import net.minecraft.registry.tag.BlockTags;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.ActionResult;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.Identifier;
+          import net.minecraft.util.hit.BlockHitResult;
+          import net.minecraft.util.math.BlockPos;
+          import net.minecraft.util.math.Direction;
+          import net.minecraft.util.math.MathHelper;
+          import net.minecraft.util.math.Vec3d;
+          import org.lwjgl.glfw.GLFW;
+
+          import java.util.ArrayList;
+          import java.util.Iterator;
+          import java.util.List;
+
+          public class FpsBoosterClient implements ClientModInitializer {
+              private static KeyBinding toggleKey;
+              private static boolean enabled = false;
+
+              private static class Pending {
+                  final BlockPos pos; final Block block; int age = 0;
+                  Pending(BlockPos pos, Block block) { this.pos = pos; this.block = block; }
+              }
+
+              private static class Job {
+                  BlockPos webPos; BlockHitResult hit; int slot;
+                  float lookYaw, lookPitch; boolean placed = false;
+              }
+
+              private static final List<Pending> pending = new ArrayList<>();
+              private static Job job = null;
+
+              @Override
+              public void onInitializeClient() {
+                  toggleKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                          "key.fpsbooster.toggle", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_G,
+                          KeyBinding.Category.create(Identifier.of("fpsbooster", "main"))));
+
+                  // Record every plate / button / lever the player places.
+                  UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
+                      if (!enabled || !world.isClient) return ActionResult.PASS;
+                      ItemStack stack = player.getStackInHand(hand);
+                      if (stack.getItem() instanceof BlockItem bi && isTarget(bi.getBlock())) {
+                          BlockPos pos = new ItemPlacementContext(player, hand, stack, hit).getBlockPos();
+                          if (world.getBlockState(pos).getBlock() != bi.getBlock()) {
+                              pending.add(new Pending(pos, bi.getBlock()));
+                          }
+                      }
+                      return ActionResult.PASS;
+                  });
+
+                  ClientTickEvents.END_CLIENT_TICK.register(FpsBoosterClient::tick);
+              }
+
+              private static boolean isTarget(Block b) {
+                  BlockState s = b.getDefaultState();
+                  return s.isIn(BlockTags.PRESSURE_PLATES) || s.isIn(BlockTags.BUTTONS) || b == Blocks.LEVER;
+              }
+
+              private static void msg(MinecraftClient mc, String text) {
+                  if (mc.player != null) mc.player.sendMessage(Text.literal("[FPS Booster] " + text), true);
+              }
+
+              private static int findWebSlot(ClientPlayerEntity p) {
+                  for (int i = 0; i < 9; i++) {
+                      if (p.getInventory().getStack(i).isOf(Blocks.COBWEB.asItem())) return i;
+                  }
+                  return -1;
+              }
+
+              private static void tick(MinecraftClient mc) {
+                  while (toggleKey.wasPressed()) {
+                      enabled = !enabled;
+                      pending.clear();
+                      msg(mc, "Auto Web " + (enabled ? "§aON" : "§cOFF"));
+                  }
+                  ClientPlayerEntity p = mc.player;
+                  if (p == null || mc.world == null || mc.interactionManager == null || p.networkHandler == null) {
+                      pending.clear(); job = null; return;
+                  }
+
+                  if (job != null) { runJob(mc, p); return; }
+                  if (!enabled) { pending.clear(); return; }
+
+                  Iterator<Pending> it = pending.iterator();
+                  while (it.hasNext()) {
+                      Pending pd = it.next();
+                      if (++pd.age > 40) { it.remove(); continue; }
+                      if (mc.world.getBlockState(pd.pos).getBlock() != pd.block) continue;
+                      it.remove();
+
+                      int slot = findWebSlot(p);
+                      if (slot == -1) { msg(mc, "§eNo cobweb in your hotbar"); return; }
+
+                      BlockPos webPos = pd.pos.up();
+                      BlockState ws = mc.world.getBlockState(webPos);
+                      if (ws.isOf(Blocks.COBWEB) || !ws.isReplaceable()) return;
+
+                      BlockHitResult hit = findHit(mc, pd.pos, webPos);
+                      if (hit == null) { msg(mc, "§eCan't place a web there"); return; }
+
+                      Job j = new Job();
+                      j.webPos = webPos; j.hit = hit; j.slot = slot;
+                      Vec3d eye = p.getEyePos();
+                      Vec3d t = Vec3d.ofCenter(webPos);
+                      double dx = t.x - eye.x, dy = t.y - eye.y, dz = t.z - eye.z;
+                      j.lookYaw = (float) (MathHelper.atan2(dz, dx) * 180.0 / Math.PI) - 90.0f;
+                      j.lookPitch = (float) -(MathHelper.atan2(dy, Math.sqrt(dx * dx + dz * dz)) * 180.0 / Math.PI);
+                      job = j;
+
+                      // Turn only the player's HEAD (server-side rotation); the camera/POV is untouched.
+                      p.networkHandler.sendPacket(new PlayerMoveC2SPacket.LookAndOnGround(
+                              j.lookYaw, j.lookPitch, p.isOnGround(), p.horizontalCollision));
+                      return;
+                  }
+              }
+
+              private static void runJob(MinecraftClient mc, ClientPlayerEntity p) {
+                  Job j = job;
+                  if (!j.placed) {
+                      int prev = p.getInventory().getSelectedSlot();
+                      p.getInventory().setSelectedSlot(j.slot);
+                      p.networkHandler.sendPacket(new UpdateSelectedSlotC2SPacket(j.slot));
+                      mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, j.hit);
+                      p.swingHand(Hand.MAIN_HAND);
+                      p.getInventory().setSelectedSlot(prev);
+                      p.networkHandler.sendPacket(new UpdateSelectedSlotC2SPacket(prev));
+                      j.placed = true;
+                  } else {
+                      // Snap the head back to where the camera is actually looking.
+                      p.networkHandler.sendPacket(new PlayerMoveC2SPacket.LookAndOnGround(
+                              p.getYaw(), p.getPitch(), p.isOnGround(), p.horizontalCollision));
+                      job = null;
+                  }
+              }
+
+              /** Finds a face to click so a cobweb ends up at webPos without toggling the lever/button. */
+              private static BlockHitResult findHit(MinecraftClient mc, BlockPos base, BlockPos webPos) {
+                  for (Direction d : Direction.values()) {
+                      BlockPos n = webPos.offset(d);
+                      if (n.equals(base)) continue;
+                      BlockState s = mc.world.getBlockState(n);
+                      if (s.isFullCube(mc.world, n) && !s.hasBlockEntity()) {
+                          Direction face = d.getOpposite();
+                          Vec3d v = Vec3d.ofCenter(n).add(face.getOffsetX() * 0.5, face.getOffsetY() * 0.5, face.getOffsetZ() * 0.5);
+                          return new BlockHitResult(v, face, n, false);
+                      }
+                  }
+                  // Pressure plates don't react to clicks, so clicking their top face is safe.
+                  if (mc.world.getBlockState(base).isIn(BlockTags.PRESSURE_PLATES)) {
+                      return new BlockHitResult(Vec3d.ofCenter(base).add(0, 0.5, 0), Direction.UP, base, false);
+                  }
+                  return null;
+              }
+          }
+          FPSEOF
+          mkdir -p src/main/resources/assets/fpsbooster
+          echo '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' | base64 -d > src/main/resources/assets/fpsbooster/icon.png
+      - name: Build
+        run: gradle build
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v1.0.${{ github.run_number }}" build/libs/fps-booster-1.0.0.jar --title "FPS Booster 1.0.${{ github.run_number }}" --notes "Fabric 1.21.11, Loader 0.19.3" --repo "${{ github.repository }}"
